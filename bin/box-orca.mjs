@@ -1,36 +1,36 @@
 #!/usr/bin/env node
-// Orca VM recipe adapter for Upstash Box (experimental).
+// Orca VM recipe adapter for Upstash Box.
 //
 // Commands:
 //   setup    store the API key, create and register an SSH key, trust the gateway host key,
 //            and install this adapter at a fixed path the recipe can call
 //   create   Orca `create` phase (provisioned-root, SSH mode): one box per workspace
+//   suspend  Orca `suspend` phase (workspace sleep): pause the box
+//   resume   Orca `resume` phase: resume the box and print the SSH connection again
 //   destroy  Orca `destroy` phase: delete the box named in the lifecycle payload
 //   doctor   check local setup without creating anything
 //
 // Contract: only the recipe-result JSON goes to stdout. Everything else goes to stderr.
 
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Box } from "@upstash/box";
 
-const VERSION = "0.1.1";
+const VERSION = "0.2.0";
 const HOME_DIR = path.join(os.homedir(), ".upstash", "box-orca");
 const CONFIG_PATH = path.join(HOME_DIR, "config.json");
 const KEY_PATH = path.join(HOME_DIR, "id_ed25519");
 const APP_DIR = path.join(HOME_DIR, "app");
 const BIN_PATH = path.join(HOME_DIR, "bin", "box-orca");
+// One file per Orca VM instance, naming the box create made for it (see recordInstance).
+const INSTANCES_DIR = path.join(HOME_DIR, "instances");
 const DEFAULT_BASE_URL = "https://us-east-1.box.upstash.com";
 const PROJECT_ROOT = "/workspace/home/repo";
 const BUNDLE_PATH = "/workspace/home/.box-orca/repo.bundle";
-// Run in a box restored from a snapshot, before Orca connects.
-const SNAPSHOT_RESET = [
-  `rm -rf "$HOME/.orca" ${PROJECT_ROOT}`,
-  `find "$HOME/.orca-remote" -maxdepth 2 \\( -name '.orcad-pid' -o -name '.orcad-pid-machine' -o -name '.orcad-readiness' -o -name '.orcad-startup-qualified' -o -name 'orcad.log' \\) -delete 2>/dev/null || true`,
-];
 // Host key of the Upstash Box SSH gateway (us-east-1). Pinned so setup never trusts a key
 // fetched over the network.
 const GATEWAY_HOST_KEY =
@@ -39,7 +39,16 @@ const GATEWAY_HOST_KEY =
 // Keep stdout clean for the recipe result, even if a dependency logs.
 const writeResult = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 console.log = (...a) => console.error(...a);
-const log = (...a) => console.error("[box-orca]", ...a);
+// Remove credentials from any URL in a message: the user:password part, and query strings.
+const redact = (text) =>
+  String(text)
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1")
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s?#]+)[?#][^\s'"]*/gi, "$1");
+const log = (...a) => {
+  const msg = redact(a.join(" "));
+  console.error("[box-orca]", msg);
+  if (LIFECYCLE.has(process.argv[2])) trace({ at: Math.round(performance.now()), msg: msg.slice(0, 200) });
+};
 
 class UserError extends Error {}
 
@@ -195,8 +204,10 @@ async function cmdSetup(flags) {
     baseUrl: flags["base-url"] || prev.baseUrl || DEFAULT_BASE_URL,
     size: flags.size || prev.size || "small",
   };
-  const snapshot = flags.snapshot ?? prev.snapshotId;
-  if (snapshot && snapshot !== true && snapshot !== "none") cfg.snapshotId = snapshot;
+  // --github: give each box your local GitHub CLI login for git over HTTPS (see githubHeaders).
+  const github = flags.github === true ? "gh" : flags.github ?? prev.github;
+  if (github === "gh") cfg.github = "gh";
+  else if (github && github !== "none") throw new UserError("--github takes no value (use your gh login) or none.");
 
   log("Checking the API key…");
   await Box.list({ apiKey: cfg.apiKey, baseUrl: cfg.baseUrl });
@@ -210,43 +221,377 @@ async function cmdSetup(flags) {
   log(`SSH key: ${await registerSSHKey(cfg)}`);
   log(`Gateway host key: ${ensureKnownHost(sshHost(cfg))}`);
   log(`Adapter: ${installSelf()}`);
+  if (cfg.github === "gh") {
+    log(githubHeaders(cfg) ? "GitHub: boxes push with your gh login" : "GitHub: gh is not signed in here; run gh auth login");
+  } else {
+    log("GitHub: off. To push from workspaces, run setup again with --github (uses your gh login).");
+  }
   log("Done. In Orca: Settings > Plugins > Install from git URL, then pick Upstash Box under Run on.");
 }
 
 // ---------- create ----------
 
-// Best effort: the newest remote runtime Orca has cached on this Mac, named like the folder Orca
-// installs on the box (orcad-<version>). Returns undefined where it cannot tell.
-function currentOrcaRuntime() {
-  const base = path.join(os.homedir(), "Library", "Application Support", "Orca", "orcad-artifacts");
+// With --github, Box's proxy adds your local GitHub CLI token to the box's requests to github.com,
+// so git over HTTPS (clone, fetch, push) works there. The token is write-only on the box record and
+// never appears inside the box. Read fresh on each create, never stored by this adapter.
+function githubHeaders(cfg) {
+  if (cfg.github !== "gh") return undefined;
+  let token = "";
+  // Orca may start this without Homebrew on PATH, so try the usual install paths too.
+  for (const gh of ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"]) {
+    try {
+      const r = sh(gh, ["auth", "token", "--hostname", "github.com"]);
+      if (r.status === 0 && r.stdout.trim()) {
+        token = r.stdout.trim();
+        break;
+      }
+    } catch {} // not installed there
+  }
+  if (!token) return undefined;
+  const basic = "Basic " + Buffer.from(`x-access-token:${token}`).toString("base64");
+  return { "github.com": { Authorization: basic } };
+}
+
+// ---------- Orca server pre-install ----------
+// On first connect Orca installs its server (orcad, ~315 files) and a pinned Node into
+// ~/.orca-remote, sending each file as its own SSH command: about 6 minutes through the gateway.
+// So create installs both first: from Orca's GitHub release, else by uploading the folder Orca
+// cached on this Mac (with the same Node from nodejs.org). Orca then finds them installed and skips
+// its own install. Anything missing here just leaves the install to Orca.
+const ORCA_ARTIFACTS = path.join(os.homedir(), "Library", "Application Support", "Orca", "orcad-artifacts");
+const ORCA_SERVER_TARGET = "linux-arm64-glibc"; // Upstash Box runs arm64 Linux with glibc
+const ORCA_SERVER_PATH = "/workspace/home/.box-orca/orcad.tgz";
+const ORCA_NODE_PATH = "/workspace/home/.box-orca/node.tgz";
+
+const sha256File = (file) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+
+// The newest server Orca built for the box's platform, with the Node archive it runs on.
+function orcaServerCache() {
   try {
-    const versions = fs
-      .readdirSync(base, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && d.name !== "node")
-      .flatMap((d) =>
-        fs.readdirSync(path.join(base, d.name)).map((v) => ({
-          v,
-          mtime: fs.statSync(path.join(base, d.name, v)).mtimeMs,
-        })),
-      )
-      .sort((a, b) => b.mtime - a.mtime);
-    return versions.length ? `orcad-${versions[0].v}` : undefined;
+    const base = path.join(ORCA_ARTIFACTS, ORCA_SERVER_TARGET);
+    const read = (dir, f) => fs.readFileSync(path.join(dir, f), "utf8").trim();
+    const dirs = fs
+      .readdirSync(base)
+      .map((v) => path.join(base, v))
+      .filter((d) => fs.existsSync(path.join(d, "orcad.js")) && fs.existsSync(path.join(d, ".runtime-node")))
+      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    if (!dirs.length) return undefined;
+    const dir = dirs[0];
+    const version = read(dir, ".version");
+    const nodeSha = read(dir, ".runtime-node");
+    if (!/^[\w.+-]+$/.test(version) || !/^[0-9a-f]{64}$/.test(nodeSha)) return undefined;
+    // Which archive holds that Node binary. Hashing it takes about a second, so remember it.
+    const cachePath = path.join(HOME_DIR, "orca-node.json");
+    let known = {};
+    try {
+      known = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    } catch {}
+    const archives = path.join(ORCA_ARTIFACTS, "node", "archives");
+    let node = known[nodeSha];
+    if (!node || !fs.existsSync(path.join(archives, node.file))) {
+      node = undefined;
+      for (const file of fs.readdirSync(archives).filter((f) => /^node-v[\d.]+-linux-arm64\.tar\.gz$/.test(f))) {
+        const bin = sh("tar", ["-xzOf", path.join(archives, file), `${file.replace(/\.tar\.gz$/, "")}/bin/node`], {
+          encoding: "buffer",
+          maxBuffer: 512 * 1024 * 1024,
+        });
+        if (bin.status !== 0) continue;
+        if (crypto.createHash("sha256").update(bin.stdout).digest("hex") === nodeSha) {
+          node = { file, archiveSha: sha256File(path.join(archives, file)) };
+          known[nodeSha] = node;
+          fs.writeFileSync(cachePath, JSON.stringify(known) + "\n", { mode: 0o600 });
+          break;
+        }
+      }
+    }
+    if (!node) return undefined;
+    return { dir, version, nodeSha, node, nodeArchive: path.join(archives, node.file) };
   } catch {
     return undefined;
   }
 }
 
-function prepareBundle(head) {
+// Archive the cached server for upload. Returns the archive path, or undefined.
+function packOrcaServer(server, outDir) {
+  const file = path.join(outDir, "orcad.tgz");
+  const r = sh("tar", [
+    "-czf", file,
+    "--exclude", "orcad.log", "--exclude", ".orcad-*", "--exclude", ".install-*",
+    "-C", server.dir, ".",
+  ], { env: { ...process.env, COPYFILE_DISABLE: "1" } }); // no macOS ._ metadata files
+  return r.status === 0 ? file : undefined;
+}
+
+// Shell script run in the box: install Node and the server where Orca looks for them.
+function orcaServerScript(server, nodeUploaded) {
+  const nodeDir = `$HOME/.orca-remote/runtimes/node-${server.nodeSha}`;
+  const serverDir = `$HOME/.orca-remote/orcad-${server.version}`;
+  const nodeName = server.node.file.replace(/\.tar\.gz$/, "");
+  const nodeVersion = nodeName.match(/^node-(v[\d.]+)-/)[1];
+  return [
+    "set -e",
+    `[ "$(uname -m)" = aarch64 ] || { echo "not arm64; leaving the install to Orca"; exit 0; }`,
+    `if [ ! -f "${nodeDir}/.verified" ]; then`,
+    ...(nodeUploaded
+      ? []
+      : [`  curl -fsSL --retry 2 -o ${q(ORCA_NODE_PATH)} https://nodejs.org/dist/${nodeVersion}/${server.node.file}`]),
+    `  echo ${q(`${server.node.archiveSha}  ${ORCA_NODE_PATH}`)} | sha256sum -c --quiet`,
+    `  mkdir -p "${nodeDir}/bin"`,
+    `  tar -xzOf ${q(ORCA_NODE_PATH)} ${q(`${nodeName}/bin/node`)} > "${nodeDir}/bin/node.part"`,
+    `  echo "${server.nodeSha}  ${nodeDir}/bin/node.part" | sha256sum -c --quiet`,
+    `  chmod 755 "${nodeDir}/bin/node.part" && mv -f "${nodeDir}/bin/node.part" "${nodeDir}/bin/node"`,
+    `  touch "${nodeDir}/.verified"`,
+    "fi",
+    `rm -f ${q(ORCA_NODE_PATH)}`,
+    `if [ ! -f "${serverDir}/.install-complete" ]; then`,
+    `  rm -rf "${serverDir}.part" && mkdir -p "${serverDir}.part"`,
+    `  tar -xzf ${q(ORCA_SERVER_PATH)} -C "${serverDir}.part"`,
+    `  rm -rf "${serverDir}" && mv "${serverDir}.part" "${serverDir}"`,
+    `  touch "${serverDir}/.install-complete"`,
+    "fi",
+    `rm -f ${q(ORCA_SERVER_PATH)}`,
+    `echo "installed orcad-${server.version}"`,
+  ].join("\n");
+}
+
+// The Orca app version on this Mac, e.g. "1.4.301".
+function orcaAppVersion() {
+  for (const app of ["/Applications/Orca.app", path.join(os.homedir(), "Applications", "Orca.app")]) {
+    const r = spawnSync("plutil", ["-extract", "CFBundleShortVersionString", "raw", path.join(app, "Contents", "Info.plist")], { encoding: "utf8" });
+    const v = !r.error && r.status === 0 ? r.stdout.trim() : "";
+    if (/^\d+\.\d+\.\d+$/.test(v)) return v;
+  }
+  return undefined;
+}
+
+// Orca 1.4.256+ publishes a server-only Linux build with each release: orcad and its pinned Node, laid
+// out as Orca installs them. The box downloads it from GitHub, so nothing is uploaded from here.
+function orcaReleaseScript(version) {
+  const base = `https://github.com/stablyai/orca/releases/download/v${version}`;
+  const file = "orca-server-linux-arm64.tar.gz";
+  const dir = `orca-server-${version}-linux-arm64`;
+  return [
+    "set -e",
+    `[ "$(uname -m)" = aarch64 ] || { echo "not arm64" >&2; exit 1; }`,
+    "t=$(mktemp -d) && trap 'rm -rf \"$t\"' EXIT && cd \"$t\"",
+    `curl -fsSL --retry 2 -o ${file} ${base}/${file}`,
+    `curl -fsSL --retry 2 -o sums.txt ${base}/orca-server-sha256sums.txt`,
+    `grep ' ${file}$' sums.txt | sha256sum -c --quiet`,
+    `tar -xzf ${file}`,
+    `v=$(cat ${dir}/orcad/.version); n=$(cat ${dir}/orcad/.runtime-node)`,
+    `echo "$n  ${dir}/runtimes/node-$n/bin/node" | sha256sum -c --quiet`,
+    `r="$HOME/.orca-remote"; mkdir -p "$r/runtimes"`,
+    `if [ ! -f "$r/runtimes/node-$n/.verified" ]; then rm -rf "$r/runtimes/node-$n"; mv ${dir}/runtimes/node-$n "$r/runtimes/"; touch "$r/runtimes/node-$n/.verified"; fi`,
+    `if [ ! -f "$r/orcad-$v/.install-complete" ]; then rm -rf "$r/orcad-$v"; mv ${dir}/orcad "$r/orcad-$v"; touch "$r/orcad-$v/.install-complete"; fi`,
+    `echo "$v"`,
+  ].join("\n");
+}
+
+// Install Orca's server in the box before Orca connects: from Orca's GitHub release, else from the
+// copy Orca cached on this Mac. Never fails create; at worst Orca installs it itself on connect.
+async function preinstallOrcaServer(box, server, workDir) {
+  const t = Date.now();
+  const secs = () => ((Date.now() - t) / 1000).toFixed(1);
+  const version = orcaAppVersion();
+  if (version) {
+    try {
+      const r = await box.exec.command(`bash -c ${q(orcaReleaseScript(version))}`);
+      if (r.exitCode === 0) {
+        log(`Orca server ${String(r.result ?? r.stdout ?? "").trim()} installed from Orca ${version}'s release (${secs()}s)`);
+        return;
+      }
+      log(`Orca ${version} has no server build the box could use (${(r.stderr || r.result || "").trim().split("\n").pop()})`);
+    } catch (e) {
+      log(`Could not download Orca's server in the box (${e.message})`);
+    }
+  }
+  const archive = server && packOrcaServer(server, workDir);
+  if (!archive) {
+    log("Orca will install its server on connect.");
+    return;
+  }
+  log(`Uploading Orca server ${server.version} from Orca's cache…`);
+  try {
+    await box.files.upload([{ path: archive, destination: ORCA_SERVER_PATH }]);
+  } catch (e) {
+    log(`Could not upload Orca's server (${e.message}); Orca will install it on connect.`);
+    return;
+  }
+  await installOrcaServer(box, server);
+}
+
+async function installOrcaServer(box, server) {
+  const t = Date.now();
+  const run = (uploaded) => box.exec.command(`bash -c ${q(orcaServerScript(server, uploaded))}`);
+  try {
+    let r = await run(false);
+    if (r.exitCode !== 0) {
+      // The box could not download Node (network policy?); send Orca's own copy instead.
+      log("Could not download Node in the box; uploading it…");
+      await box.files.upload([{ path: server.nodeArchive, destination: ORCA_NODE_PATH }]);
+      r = await run(true);
+    }
+    if (r.exitCode !== 0) throw new Error((r.stderr || r.result || "").trim().slice(-300));
+    log(`Orca server ${server.version} installed (${((Date.now() - t) / 1000).toFixed(1)}s)`);
+  } catch (e) {
+    log(`Could not pre-install Orca's server (${e.message}); Orca will install it on connect.`);
+  }
+}
+
+// A git bundle of head, or with base only the commits after base. Written into dir.
+function prepareBundle(head, dir, base) {
   const ref = `refs/box-orca/tmp-${process.pid}-${Date.now()}`;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "box-orca-"));
-  const file = path.join(dir, "repo.bundle");
+  const file = path.join(dir, base ? "delta.bundle" : "repo.bundle");
   shOk("git", ["update-ref", ref, head]);
   try {
-    shOk("git", ["bundle", "create", file, ref], { stdio: ["ignore", "pipe", "pipe"] });
+    shOk("git", ["bundle", "create", file, ref, ...(base ? [`^${base}`] : [])], { stdio: ["ignore", "pipe", "pipe"] });
   } finally {
     sh("git", ["update-ref", "-d", ref]);
   }
-  return { file, ref, dir };
+  return { file, ref, bytes: fs.statSync(file).size };
+}
+
+// The local remotes, as the box should see them. Orca matches a workspace to its project by these
+// (a fork needs its upstream), so the box gets all of them, not only origin.
+function localRemotes(fallbackUrl) {
+  const names = sh("git", ["remote"]).stdout.split("\n").map((n) => n.trim()).filter(Boolean);
+  const remotes = names
+    .map((name) => ({
+      name,
+      url: sh("git", ["remote", "get-url", name]).stdout.trim(),
+      pushUrls: sh("git", ["remote", "get-url", "--push", "--all", name]).stdout.split("\n").map((u) => u.trim()).filter(Boolean),
+    }))
+    .filter((r) => r.url)
+    .map((r) => {
+      const url = boxRemoteUrl(r.url);
+      if (!url) {
+        log(`Leaving remote ${r.name} out of the box: only HTTP(S) and SSH remotes are copied.`);
+        return undefined;
+      }
+      // Without its own push URL, a remote pushes to its fetch URL, here and in the box.
+      const explicitPush = r.pushUrls.length > 0 && (r.pushUrls.length > 1 || r.pushUrls[0] !== r.url);
+      if (!explicitPush) return { name: r.name, url, rawUrl: r.url };
+      // Keep separate push URLs (for example upstream fetching the canonical repo, pushing to a fork).
+      // If none can be copied (pushing turned off, or a local path), turn pushing off in the box too,
+      // so a push never falls back to the fetch URL.
+      const pushUrls = r.pushUrls.map(boxRemoteUrl).filter(Boolean);
+      const omitted = r.pushUrls.length - pushUrls.length;
+      if (!pushUrls.length) log(`Remote ${r.name}: its push URL can't be used in the box, so pushing to it is off there.`);
+      else if (omitted) {
+        log(`Remote ${r.name}: ${omitted} of its ${r.pushUrls.length} push URLs can't be used in the box ` +
+          "(only HTTP(S) and SSH are copied), so pushes there skip them.");
+      }
+      return { name: r.name, url, rawUrl: r.url, pushUrls: pushUrls.length ? pushUrls : ["DISABLED"] };
+    })
+    .filter(Boolean);
+  // Orca expects an origin. Without one, alias the remote Orca names, with that remote's push settings,
+  // so the alias never pushes anywhere the original would not.
+  const fallback = fallbackUrl && boxRemoteUrl(fallbackUrl);
+  if (!remotes.some((r) => r.name === "origin") && fallback) {
+    // Prefer the remote whose URL is exactly Orca's; else any with the same HTTPS URL, but only if
+    // they all push the same way. Otherwise the alias gets pushing off.
+    const exact = remotes.filter((r) => r.rawUrl === fallbackUrl.trim());
+    const candidates = exact.length === 1 ? exact : remotes.filter((r) => r.url === fallback);
+    const policies = new Set(candidates.map((r) => JSON.stringify(r.pushUrls ?? null)));
+    const same = candidates.length && policies.size === 1 ? candidates[0] : undefined;
+    remotes.unshift({ url: fallback, pushUrls: same ? same.pushUrls : ["DISABLED"], name: "origin" });
+    if (!same) log("Added origin for Orca with pushing off: no single remote of yours matches it.");
+  }
+  return remotes.map(({ rawUrl, ...r }) => (r.pushUrls ? r : { name: r.name, url: r.url }));
+}
+
+// A branch the box can fetch from GitHub (or another HTTPS host) that already holds most of head's
+// history: the merge base with upstream's or origin's default branch. Then only the commits after
+// it are uploaded from this machine.
+function fetchableBase(head, remotes) {
+  const order = ["upstream", "origin", ...remotes.map((r) => r.name)];
+  for (const name of [...new Set(order)]) {
+    const remote = remotes.find((r) => r.name === name);
+    if (!remote || !/^https:\/\//.test(remote.url)) continue;
+    const symbolic = sh("git", ["symbolic-ref", "--quiet", `refs/remotes/${name}/HEAD`]).stdout.trim();
+    const candidates = [symbolic, `refs/remotes/${name}/main`, `refs/remotes/${name}/master`].filter(Boolean);
+    for (const ref of candidates) {
+      if (sh("git", ["rev-parse", "--verify", "--quiet", ref]).status !== 0) continue;
+      const base = sh("git", ["merge-base", head, ref]).stdout.trim();
+      if (base) return { remote, branch: ref.replace(`refs/remotes/${name}/`, ""), base };
+    }
+  }
+  return undefined;
+}
+
+// The Box file API takes files up to 100 MiB.
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+
+// Run with node in the box: marks Claude Code's onboarding as done. The folder trust prompt is left
+// to the user: trusting it would apply the branch's own .claude settings without asking.
+const CLAUDE_FIRST_RUN = `
+const fs = require("node:fs"), p = require("node:os").homedir() + "/.claude.json";
+let c = {}; try { c = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
+c.hasCompletedOnboarding = true;
+c.hasSeenAutoDefaultNudge = true;
+fs.writeFileSync(p, JSON.stringify(c, null, 2), { mode: 0o600 });
+`;
+
+// ---------- instances ----------
+// Orca can send destroy with only an instance id, when create started but never returned a result
+// (it failed, timed out, or Orca quit). So create labels the box with the instance id and records it
+// locally as soon as the box exists, and destroy finds the box from either.
+
+// Box labels are at most 20 characters and Orca's instance ids are longer, so label with a hash.
+const instanceLabel = (instanceId) =>
+  "oi-" + crypto.createHash("sha256").update(instanceId).digest("hex").slice(0, 16);
+const instancePath = (instanceId) => path.join(INSTANCES_DIR, `${instanceLabel(instanceId)}.json`);
+
+function recordInstance(instanceId, boxId) {
+  fs.mkdirSync(INSTANCES_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(instancePath(instanceId), JSON.stringify({ instanceId, boxId }) + "\n", { mode: 0o600 });
+}
+
+function forgetInstance(instanceId) {
+  if (instanceId) fs.rmSync(instancePath(instanceId), { force: true });
+}
+
+// The box create recorded for an instance, if any.
+function recordedBoxId(instanceId) {
+  try {
+    return JSON.parse(fs.readFileSync(instancePath(instanceId), "utf8")).boxId;
+  } catch {
+    return undefined;
+  }
+}
+
+// The boxes carrying an instance's label (a box can exist before it was recorded).
+async function instanceBoxIds(cfg, instanceId) {
+  const boxes = await Box.list({ apiKey: cfg.apiKey, baseUrl: cfg.baseUrl, label: instanceLabel(instanceId) });
+  return boxes.filter((b) => b.status !== "deleted").map((b) => b.id);
+}
+
+// A remote URL as the box should see it: HTTP(S) (the box has no SSH key), with no user, password,
+// query or fragment from the local URL. Anything else (local paths, other protocols) returns
+// undefined and the remote is left out, so no credential can reach the box.
+function boxRemoteUrl(url) {
+  let u = url.trim();
+  const scp = u.match(/^[^@/\s]+@([^:/\s]+):(?!\/\/)(.+)$/); // git@github.com:owner/repo.git
+  if (scp) u = `https://${scp[1]}/${scp[2].replace(/^\/+/, "")}`;
+  const ssh = u.match(/^ssh:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\/(.+)$/); // ssh://git@host[:port]/owner/repo.git
+  if (ssh) u = `https://${ssh[1]}/${ssh[2]}`;
+  let parsed;
+  try {
+    parsed = new URL(u);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined;
+  // GitHub's SSH-over-443 host; its HTTPS endpoint is github.com.
+  if (parsed.hostname === "ssh.github.com") {
+    parsed.hostname = "github.com";
+    parsed.port = "";
+  }
+  parsed.username = "";
+  parsed.password = "";
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
 }
 
 async function waitForSSH(cfg, boxId, timeoutMs = 180_000) {
@@ -267,7 +612,7 @@ async function cmdCreate() {
   if (env.ORCA_RECIPE_RESULT_SCHEMA_VERSION !== "2") {
     throw new UserError(
       `This recipe needs provisioned-root (schema 2); Orca asked for schema ` +
-        `${env.ORCA_RECIPE_RESULT_SCHEMA_VERSION ?? "(unset)"}. Update Orca to >=1.4.245.`,
+        `${env.ORCA_RECIPE_RESULT_SCHEMA_VERSION ?? "(unset)"}. Update Orca to >=1.4.256.`,
     );
   }
   if (env.ORCA_REPO_PATH) process.chdir(env.ORCA_REPO_PATH);
@@ -285,34 +630,66 @@ async function cmdCreate() {
 
   // The pinned commit must be in the local repo; fetch it with the user's local git auth if not.
   if (sh("git", ["cat-file", "-e", `${head}^{commit}`]).status !== 0) {
-    log(`Fetching ${repoRef} from ${repoUrl}…`);
+    log(`Fetching ${repoRef} from ${boxRemoteUrl(repoUrl) ?? "its remote"}…`);
     shOk("git", ["fetch", repoUrl, repoRef], { stdio: ["ignore", "pipe", "pipe"] });
     shOk("git", ["cat-file", "-e", `${head}^{commit}`]);
   }
   const userName = sh("git", ["config", "user.name"]).stdout.trim();
   const userEmail = sh("git", ["config", "user.email"]).stdout.trim();
 
-  log(`Bundling ${head.slice(0, 12)}…`);
-  const bundle = prepareBundle(head);
-  log(`Bundle: ${(fs.statSync(bundle.file).size / 1e6).toFixed(1)} MB`);
+  const remotes = localRemotes(repoUrl);
+  const remoteNames = sh("git", ["remote"]).stdout.split("\n").map((n) => n.trim()).filter(Boolean);
+  if (!remotes.length) {
+    throw new UserError(
+      `No remote of this repository can be used in a box (${remoteNames.join(", ") || "no remotes"}). ` +
+        "Add an HTTPS or SSH remote, for example: git remote add origin https://github.com/<owner>/<repo>.git",
+    );
+  }
+  const seed = fetchableBase(head, remotes);
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "box-orca-"));
+  // Remove the bundles however create ends, including errors before the box exists.
+  process.once("exit", () => fs.rmSync(workDir, { recursive: true, force: true }));
+  // Cancelled (Orca gave up, or Ctrl-C): delete the box if there is one, then exit, which removes
+  // the bundles. A box still being created is labeled, so destroy finds it later.
+  let box;
+  let cleanup = async () => {};
+  const onSignal = (sig) => {
+    cleanup(sig).finally(() => process.exit(130));
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  // The whole history, sent only when the box cannot fetch the base itself (private repo, no login).
+  const fullBundle = () => {
+    log(`Bundling ${head.slice(0, 12)}…`);
+    const b = prepareBundle(head, workDir);
+    log(`Bundle: ${(b.bytes / 1e6).toFixed(1)} MB`);
+    if (b.bytes > MAX_UPLOAD_BYTES) {
+      throw new UserError(
+        `The repository bundle is ${(b.bytes / 1048576).toFixed(0)} MiB; Upstash Box uploads are limited to 100 MiB.`,
+      );
+    }
+    return b;
+  };
+  let delta;
+  if (seed && seed.base !== head) delta = prepareBundle(head, workDir, seed.base);
+  let bundle = seed ? delta : fullBundle();
 
   const name = `orca-${branch}`.replace(/[^A-Za-z0-9-]/g, "-").replace(/-+/g, "-").slice(0, 48);
-  const boxOpts = { apiKey: cfg.apiKey, baseUrl: cfg.baseUrl, name, labels: ["orca"], size: cfg.size };
-  if (!cfg.snapshotId) boxOpts.runtime = "node";
-
-  if (cfg.snapshotId && cfg.snapshotRuntime) {
-    const current = currentOrcaRuntime();
-    if (current && current !== cfg.snapshotRuntime) {
-      log(`Your snapshot has Orca runtime ${cfg.snapshotRuntime}, but this Orca uses ${current}. ` +
-        "This workspace will reinstall it on first connect. Afterwards run `box-orca snapshot` to refresh.");
-    }
+  const instanceId = env.ORCA_VM_INSTANCE_ID;
+  const labels = instanceId ? ["orca", instanceLabel(instanceId)] : ["orca"];
+  const boxOpts = { apiKey: cfg.apiKey, baseUrl: cfg.baseUrl, name, labels, size: cfg.size };
+  if (cfg.github === "gh") {
+    const attachHeaders = githubHeaders(cfg);
+    if (attachHeaders) boxOpts.attachHeaders = attachHeaders;
+    else log("GitHub: gh is not signed in on this computer (gh auth login), so the box cannot push.");
   }
-  log(cfg.snapshotId ? `Creating box from snapshot ${cfg.snapshotId}…` : "Creating box…");
-  const box = cfg.snapshotId ? await Box.fromSnapshot(cfg.snapshotId, boxOpts) : await Box.create(boxOpts);
+
+  log("Creating box…");
+  box = await Box.create({ ...boxOpts, runtime: "node" });
   log(`Box ${box.id} is up`);
 
   let cleaned = false;
-  const cleanup = async (why) => {
+  cleanup = async (why) => {
     if (cleaned) return;
     cleaned = true;
     log(`Create failed (${why}); deleting box ${box.id}…`);
@@ -320,44 +697,82 @@ async function cmdCreate() {
       await box.delete();
       log(`Deleted ${box.id}`);
     } catch (e) {
+      // Keep the instance record, so deleting the workspace in Orca can still find the box.
       log(`Could not delete ${box.id}: ${e.message}. Delete it in the Upstash Console (Box).`);
+      return;
+    }
+    try {
+      forgetInstance(instanceId);
+    } catch (e) {
+      log(`Could not remove the local instance record (${e.message})`);
     }
   };
-  const onSignal = (sig) => {
-    cleanup(sig).finally(() => process.exit(130));
-  };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
 
   try {
+    if (instanceId) {
+      try {
+        recordInstance(instanceId, box.id);
+      } catch (e) {
+        // destroy still finds the box by its instance label.
+        log(`Could not record the instance locally (${e.message})`);
+      }
+    }
     await box.files.mkdir(path.posix.dirname(BUNDLE_PATH), { parents: true });
-    log("Uploading repository…");
-    await box.files.upload([{ path: bundle.file, destination: BUNDLE_PATH }]);
+    // Install Orca's server while the repository is set up.
+    // Optional: on any error, Orca installs its server on connect.
+    const serverInstall = Promise.resolve()
+      .then(() => preinstallOrcaServer(box, orcaServerCache(), workDir))
+      .catch((e) => log(`Could not pre-install Orca's server (${e.message}); Orca will install it on connect.`));
 
-    const script = [
+    const run = async (lines) => {
+      const r = await box.exec.command(`bash -c ${q(["set -e", `cd ${q(PROJECT_ROOT)}`, ...lines].join("\n"))}`);
+      return { ok: r.exitCode === 0, out: String(r.result ?? r.stdout ?? "").trim(), err: (r.stderr || r.result || "").trim() };
+    };
+    const init = await box.exec.command(`bash -c ${q([
       "set -e",
-      // From a snapshot: give this workspace its own Orca identity and a fresh checkout, but keep the
-      // installed Orca runtime (~/.orca-remote) and agent logins. Never reuse ~/.orca across boxes.
-      ...(cfg.snapshotId ? SNAPSHOT_RESET : []),
-      // A bundle clone copies only branches and tags, so fetch the temporary ref explicitly.
       `git init --quiet ${q(PROJECT_ROOT)}`,
       `cd ${q(PROJECT_ROOT)}`,
-      `git fetch --quiet ${q(BUNDLE_PATH)} ${q(`${bundle.ref}:refs/box-orca/source`)}`,
-      `git remote add origin ${q(repoUrl)}`,
+      ...remotes.flatMap((r) => [
+        `git remote add ${q(r.name)} ${q(r.url)}`,
+        ...(r.pushUrls ?? []).map((u) => `git remote set-url --push --add ${q(r.name)} ${q(u)}`),
+      ]),
+    ].join("\n"))}`);
+    if (init.exitCode !== 0) throw new Error(`Setting up the repository failed: ${(init.stderr || init.result || "").trim()}`);
+
+    // Fetch the shared history from the git host inside the box, then only head's own commits from here.
+    let seeded = false;
+    if (seed) {
+      log(`Fetching ${seed.remote.name}/${seed.branch} in the box from ${seed.remote.url}…`);
+      const r = await run([
+        `GIT_TERMINAL_PROMPT=0 timeout 600 git fetch --quiet --no-tags ${q(seed.remote.name)} ${q(`${seed.branch}:refs/remotes/${seed.remote.name}/${seed.branch}`)}`,
+        `git cat-file -e ${q(`${seed.base}^{commit}`)}`,
+      ]).catch((e) => ({ ok: false, err: e.message ?? String(e) }));
+      seeded = r.ok;
+      if (!seeded) log(`The box could not fetch it (${r.err.split("\n").pop()}); uploading the repository instead.`);
+    }
+    // Without a seed the full bundle was already built above.
+    if (seed && !seeded) bundle = fullBundle();
+    if (bundle) {
+      log(`Uploading ${seeded ? `${bundle.bytes} bytes of local commits` : "repository"}…`);
+      await box.files.upload([{ path: bundle.file, destination: BUNDLE_PATH }]);
+    }
+
+    const checkout = await run([
+      // A bundle clone copies only branches and tags, so fetch the temporary ref explicitly.
+      ...(bundle ? [`git fetch --quiet ${q(BUNDLE_PATH)} ${q(`${bundle.ref}:refs/box-orca/source`)}`] : []),
       `git checkout --quiet -B ${q(branch)} ${q(head)}`,
-      "git update-ref -d refs/box-orca/source",
+      ...(bundle ? ["git update-ref -d refs/box-orca/source", `rm -f ${q(BUNDLE_PATH)}`] : []),
       userName ? `git config user.name ${q(userName)}` : "true",
       userEmail ? `git config user.email ${q(userEmail)}` : "true",
-      `rm -f ${q(BUNDLE_PATH)}`,
+      // Claude Code is preinstalled. Skip its first-run screens; logins and folder trust are left alone.
+      `node -e ${q(CLAUDE_FIRST_RUN)}`,
       "git rev-parse HEAD",
-    ].join("\n");
-    const run = await box.exec.command(`bash -c ${q(script)}`);
-    if (run.exitCode !== 0) {
-      throw new Error(`Checkout in box failed (${run.exitCode}): ${(run.stderr || run.result || "").trim()}`);
-    }
-    const got = String(run.result ?? run.stdout ?? "").trim().split("\n").pop();
+    ]);
+    if (!checkout.ok) throw new Error(`Checkout in box failed: ${checkout.err}`);
+    const got = checkout.out.split("\n").pop();
     if (got !== head) throw new Error(`Checkout landed on ${got}, expected ${head}`);
 
+    await serverInstall;
     log("Waiting for SSH…");
     await waitForSSH(cfg, box.id);
 
@@ -366,13 +781,11 @@ async function cmdCreate() {
     await cleanup(e.message);
     throw e;
   } finally {
-    fs.rmSync(bundle.dir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
   }
 }
-
-// ---------- destroy ----------
 
 // The SSH connection Orca dials. create and resume both print it.
 function recipeResult(cfg, boxId) {
@@ -396,7 +809,7 @@ function recipeResult(cfg, boxId) {
 }
 
 // suspend, resume and destroy get Orca's lifecycle payload on stdin.
-async function payloadBoxId() {
+async function readPayload() {
   const chunks = [];
   if (!process.stdin.isTTY) for await (const c of process.stdin) chunks.push(c);
   const raw = Buffer.concat(chunks).toString("utf8").trim();
@@ -412,6 +825,11 @@ async function payloadBoxId() {
       ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shape(x, d + 1)]))
       : typeof v;
   trace({ payload: payload ? shape(payload) : raw ? "unparsed" : "empty", resourceId: id ?? null });
+  return { id, instanceId: payload?.instanceId ?? process.env.ORCA_VM_INSTANCE_ID };
+}
+
+async function payloadBoxId() {
+  const { id } = await readPayload();
   if (!id) throw new UserError("No resourceId in the lifecycle payload.");
   return id;
 }
@@ -419,12 +837,10 @@ async function payloadBoxId() {
 const boxStatus = async (box) => (await box.getStatus()).status;
 
 // ---------- suspend / resume ----------
-// Not declared in vm-recipe.json yet. After a suspend, Orca keeps reconnecting to the workspace,
-// and the Box SSH gateway wakes a paused box on any new SSH login, so the box is running again
-// within about 30 seconds. Declare these once Orca stops reconnecting to suspended workspaces, or
-// Box can turn off wake-on-SSH for a box.
-// Pausing stops the box's processes but keeps its files. On reconnect Orca restarts its daemon and
-// resumes the agent conversation from its saved history; a command running at pause time is lost.
+// Sleep in Orca pauses the box: its processes stop, its files stay. Orca 1.4.256+ stops dialing a
+// sleeping workspace (the Box SSH gateway would wake the box on any login). On wake, Orca restarts
+// its daemon and resumes the agent conversation from its saved history; a command running at pause
+// time is lost.
 
 async function cmdSuspend() {
   const cfg = readConfig();
@@ -457,75 +873,44 @@ async function cmdResume() {
 
 async function cmdDestroy() {
   const cfg = readConfig();
-  const id = await payloadBoxId();
+  const { id, instanceId } = await readPayload();
+  if (!id && !instanceId) throw new UserError("No resourceId or instanceId in the lifecycle payload.");
 
   // destroy must be safe to repeat: a box that is already gone counts as success.
   const gone = (e) => e?.statusCode === 404 || /not found|been deleted|already deleted/i.test(e?.message ?? "");
-  try {
-    const box = await Box.get(id, { apiKey: cfg.apiKey, baseUrl: cfg.baseUrl });
-    await box.delete();
-    log(`Deleted box ${id}`);
-  } catch (e) {
-    if (!gone(e)) throw e;
-    log(`Box ${id} is already gone`);
-  }
-}
-
-// ---------- snapshot ----------
-// Snapshot a workspace box Orca has already set up, so later workspaces skip the runtime install.
-// `create` removes the snapshot's Orca identity and checkout from every box restored from it.
-
-async function cmdSnapshot(flags) {
-  const cfg = readConfig();
-  let boxId = typeof flags.box === "string" ? flags.box : undefined;
-  if (!boxId) {
-    const boxes = await Box.list({ apiKey: cfg.apiKey, baseUrl: cfg.baseUrl, label: "orca" });
-    const live = boxes.filter((b) => b.status !== "deleted");
-    if (live.length !== 1) {
-      throw new UserError(
-        live.length
-          ? `Found ${live.length} Orca boxes (${live.map((b) => b.id).join(", ")}); pick one with --box <id>.`
-          : "No Orca workspace box found. Create one workspace in Orca on Upstash Box first, then run this.",
-      );
-    }
-    boxId = live[0].id;
-  }
-  const box = await Box.get(boxId, { apiKey: cfg.apiKey, baseUrl: cfg.baseUrl });
-  const check = await box.exec.command(
-    `bash -c ${q('ls -d "$HOME"/.orca-remote/orcad-*/.install-complete 2>/dev/null | head -1 | xargs -r dirname | xargs -r basename')}`,
-  );
-  const runtime = String(check.result ?? check.stdout ?? "").trim();
-  if (!runtime) {
-    throw new UserError(`Orca's runtime is not installed on ${boxId} yet. Wait until the workspace has connected, then retry.`);
-  }
-  const logins = await box.exec.command(
-    `bash -c ${q(
-      '[ -s "$HOME/.claude/.credentials.json" ] && echo claude; ' +
-        '[ -s "$HOME/.codex/auth.json" ] && echo codex; ' +
-        'gh auth status >/dev/null 2>&1 && echo gh; true',
-    )}`,
-  );
-  const found = String(logins.result ?? logins.stdout ?? "").trim().split("\n").filter(Boolean);
-  const loggedIn = found.filter((n) => n !== "gh");
-  const ghLoggedIn = found.includes("gh");
-
-  log(`Snapshotting ${boxId} (Orca runtime ${runtime})…`);
-  const snap = await box.snapshot({ name: `box-orca-${runtime}`.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 60) });
-  const previous = cfg.snapshotId;
-  writeConfig({ ...cfg, snapshotId: snap.id, snapshotRuntime: runtime });
-  log(`Saved snapshot ${snap.id}. New workspaces start from it.`);
-  log(loggedIn.length ? `Agent logins included: ${loggedIn.join(", ")}` :
-    "No agent logins found in the box; agents will ask you to log in in each workspace.");
-  if (!ghLoggedIn) {
-    log("No GitHub login in the box. To push from workspaces, connect GitHub in the Upstash Console " +
-      "(Box > Settings), or run `gh auth login` and `gh auth setup-git` in the box and snapshot again.");
-  }
-  if (previous && previous !== snap.id) {
+  const done = new Set();
+  const del = async (boxId) => {
+    if (done.has(boxId)) return;
+    done.add(boxId);
     try {
-      await box.deleteSnapshot(previous);
-      log(`Deleted the previous snapshot ${previous}`);
+      const box = await Box.get(boxId, { apiKey: cfg.apiKey, baseUrl: cfg.baseUrl });
+      await box.delete();
+      log(`Deleted box ${boxId}`);
     } catch (e) {
-      log(`Could not delete the previous snapshot ${previous}: ${e.message}`);
+      if (!gone(e)) throw e;
+      log(`Box ${boxId} is already gone`);
+    }
+  };
+  // The box Orca knows about goes first, whatever happens with the lookup below.
+  if (id) await del(id);
+  const recorded = instanceId && recordedBoxId(instanceId);
+  if (recorded) await del(recorded);
+
+  // A create that never returned a result left no resourceId: find its boxes from the instance id.
+  if (instanceId) {
+    let found;
+    try {
+      found = await instanceBoxIds(cfg, instanceId);
+    } catch (e) {
+      // Fail so Orca retries; deleting again is safe.
+      throw new Error(`Could not look up boxes for ${instanceId}: ${e.message}`);
+    }
+    for (const boxId of found) await del(boxId);
+    if (!done.size) log(`No box was created for ${instanceId}`);
+    try {
+      forgetInstance(instanceId);
+    } catch (e) {
+      log(`Could not remove the local instance record (${e.message})`);
     }
   }
 }
@@ -567,13 +952,12 @@ const commands = {
   suspend: cmdSuspend,
   resume: cmdResume,
   destroy: cmdDestroy,
-  snapshot: cmdSnapshot,
   doctor: cmdDoctor,
 };
 if (cmd === "--version" || cmd === "version") {
   console.error(VERSION);
 } else if (!commands[cmd]) {
-  console.error(`box-orca ${VERSION}\nUsage: box-orca <setup|create|suspend|resume|destroy|snapshot|doctor>`);
+  console.error(`box-orca ${VERSION}\nUsage: box-orca <setup|create|suspend|resume|destroy|doctor>`);
   process.exitCode = 2;
 } else {
   const started = Date.now();
@@ -585,7 +969,7 @@ if (cmd === "--version" || cmd === "version") {
     .catch((e) => {
       const userFacing = e instanceof UserError || e?.name === "BoxError";
       log(userFacing ? e.message : e.stack || e.message);
-      if (LIFECYCLE.has(cmd)) trace({ ok: false, ms: Date.now() - started, error: e.message });
+      if (LIFECYCLE.has(cmd)) trace({ ok: false, ms: Date.now() - started, error: redact(e.message) });
       process.exit(1);
     });
 }

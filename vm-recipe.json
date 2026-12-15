@@ -5,5 +5,7 @@
   "description": "One Upstash Box per workspace, reached over the Upstash Box SSH gateway",
   "checkoutMode": "provisioned-root",
   "create": "\"$HOME/.upstash/box-orca/bin/box-orca\" create",
+  "suspend": "\"$HOME/.upstash/box-orca/bin/box-orca\" suspend",
+  "resume": "\"$HOME/.upstash/box-orca/bin/box-orca\" resume",
   "destroy": "\"$HOME/.upstash/box-orca/bin/box-orca\" destroy"
 }

@@ -1,8 +1,8 @@
 {
   "name": "@upstash/box-orca",
   "private": true,
-  "version": "0.1.1",
-  "description": "Experimental Orca VM recipe adapter for Upstash Box",
+  "version": "0.2.0",
+  "description": "Orca VM recipe adapter for Upstash Box",
   "type": "module",
   "bin": {
     "box-orca": "bin/box-orca.mjs"

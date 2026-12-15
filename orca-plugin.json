@@ -4,8 +4,8 @@
   "id": "upstash-box",
   "publisher": "upstash",
   "name": "Upstash Box",
-  "version": "0.1.1",
-  "description": "Experimental. Run each Orca workspace in its own Upstash Box, reached over SSH.",
+  "version": "0.2.0",
+  "description": "Run each Orca workspace in its own Upstash Box, reached over SSH. Sleeping the workspace pauses the box.",
   "license": "MIT",
   "homepage": "https://upstash.com/docs/box",
   "repository": "https://github.com/upstash/box-orca-plugin",
@@ -19,7 +19,7 @@
     "alt": "Upstash logo with the text Box for Orca: every workspace in its own Upstash Box"
   },
   "engines": {
-    "orca": ">=1.4.245"
+    "orca": ">=1.4.256"
   },
   "contributes": {
     "vmRecipes": [
